@@ -508,5 +508,56 @@ async def test_full_pipeline_checkpoint_cycle(saga_dir):
         assert checkpoint.context_index == expected_idx
 
 
+@pytest.mark.asyncio
+async def test_resume_empty_and_malformed_saga_returns_none(saga_dir):
+    """Empty (0-byte) or malformed saga files must return None on resume."""
+    empty_file = saga_dir / "empty-task.json"
+    empty_file.write_text("", encoding="utf-8")
+    assert await SagaManager.resume_from(saga_dir, "empty-task") is None
+
+    malformed_file = saga_dir / "malformed-task.json"
+    malformed_file.write_text('{"task_id": "malformed-task", "checkpoints": "not_a_dict"}', encoding="utf-8")
+    assert await SagaManager.resume_from(saga_dir, "malformed-task") is None
+
+
+@pytest.mark.asyncio
+async def test_rollback_awaits_awaitable_returning_lambda_and_sync_compensation(saga_dir):
+    """rollback_to must await lambdas/wrappers returning coroutines as well as call sync compensations."""
+    saga = SagaManager(saga_dir, "awaitable-comp", auto_persist=False)
+    calls = []
+
+    async def async_comp(phase: str):
+        await asyncio.sleep(0)
+        calls.append(f"async:{phase}")
+
+    def sync_comp():
+        calls.append("sync:debate")
+
+    await saga.checkpoint_phase("analysis", {}, "S1", 5)
+    await saga.checkpoint_phase("debate", {}, "S2", 10, compensation=sync_comp)
+    await saga.checkpoint_phase("architecture", {}, "S3", 15, compensation=lambda: async_comp("architecture"))
+
+    assert await saga.rollback_to("analysis") is True
+    assert calls == ["async:architecture", "sync:debate"]
+
+
+@pytest.mark.asyncio
+async def test_update_context_persists_flags_for_resume(saga_dir):
+    """update_context after checkpoint_phase persists flags so resume_from restores guards."""
+    saga = SagaManager(saga_dir, "ctx-persist", auto_persist=True)
+    await saga.checkpoint_phase("analysis", {}, "S1", 5)
+    saga.update_context(analysis_complete=True)
+    await saga.checkpoint_phase("debate", {}, "S2", 10)
+    saga.update_context(debate_complete=True)
+    await saga.checkpoint_phase("architecture", {"plan": "ready"}, "S3", 15)
+    saga.update_context(architecture_approved=True)
+
+    recovered = await SagaManager.resume_from(saga_dir, "ctx-persist")
+    assert recovered is not None
+    assert recovered.context.architecture_approved is True
+    can_enter, _ = recovered.can_enter_phase("execution")
+    assert can_enter is True
+
+
 if __name__ == "__main__":
     main()

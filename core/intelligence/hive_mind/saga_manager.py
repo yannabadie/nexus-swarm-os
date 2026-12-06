@@ -35,6 +35,7 @@ Date: 2025-12-10
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -413,10 +414,14 @@ class SagaManager:
         Args:
             **kwargs: Flags to update (e.g., analysis_complete=True)
         """
+        updated = False
         for key, value in kwargs.items():
             if hasattr(self._context, key):
                 setattr(self._context, key, value)
+                updated = True
                 logger.debug(f"Saga context updated: {key}={value}")
+        if updated and self._auto_persist and self._checkpoints and self._store.exists:
+            self._store.save(self._serialize_state())
 
     # -------------------------------------------------------------------------
     # Checkpointing
@@ -549,20 +554,21 @@ class SagaManager:
             return False
 
         # Run compensations in reverse order for phases AFTER target
+        compensated_phases: list[str] = []
         for phase in reversed(PHASE_ORDER[target_idx + 1 :]):
             if phase in self._checkpoints:
                 # Run compensation
                 compensation = self._compensations.get(phase)
                 if compensation:
                     try:
-                        if asyncio.iscoroutinefunction(compensation):
-                            await compensation()
-                        else:
-                            compensation()
+                        result = compensation()
+                        if inspect.isawaitable(result):
+                            await result
                         logger.info(f"Compensation executed for phase '{phase}'")
                     except Exception as e:
                         logger.error(f"Compensation failed for phase '{phase}': {e}")
 
+                compensated_phases.append(phase)
                 # Remove checkpoint
                 del self._checkpoints[phase]
 
@@ -616,7 +622,7 @@ class SagaManager:
                     payload={
                         "task_id": self._task_id,
                         "target_phase": target_phase,
-                        "compensated_phases": [p for p in PHASE_ORDER[target_idx + 1 :] if p in self._checkpoints],
+                        "compensated_phases": compensated_phases,
                         "timestamp": datetime.now().isoformat(),
                     },
                     correlation_id=self._task_id,
@@ -651,15 +657,19 @@ class SagaManager:
     # Persistence
     # -------------------------------------------------------------------------
 
-    async def _persist(self) -> None:
-        """Persist saga state to disk atomically."""
-        data = {
+    def _serialize_state(self) -> dict[str, Any]:
+        """Build a JSON-serializable snapshot of the current saga state."""
+        return {
             "task_id": self._task_id,
             "created_at": self._created_at.isoformat(),
             "recovery_point": self._recovery_point,
             "context": self._context.to_dict(),
-            "checkpoints": {phase: cp.to_dict() for phase, cp in self._checkpoints.items()},
+            "checkpoints": {phase: cp.to_dict() for phase, cp in list(self._checkpoints.items())},
         }
+
+    async def _persist(self) -> None:
+        """Persist saga state to disk atomically."""
+        data = self._serialize_state()
 
         # Use AtomicJsonStore for crash-safe write
         # Note: AtomicJsonStore.save() is sync, run in executor to not block
@@ -692,20 +702,35 @@ class SagaManager:
             logger.error(f"Failed to load saga for task {task_id[:8]}: {e}")
             return None
 
+        if not isinstance(data, dict) or not data:
+            logger.warning(f"Empty or invalid saga data for task {task_id[:8]}...")
+            return None
+
         # Create manager
         saga = cls(sagas_dir, task_id, auto_persist=True)
 
-        # Restore state
-        saga._created_at = datetime.fromisoformat(data.get("created_at", datetime.now().isoformat()))
-        saga._recovery_point = data.get("recovery_point")
+        try:
+            # Restore state
+            saga._created_at = datetime.fromisoformat(data.get("created_at", datetime.now().isoformat()))
+            saga._recovery_point = data.get("recovery_point")
 
-        # Restore context
-        ctx_data = data.get("context", {})
-        saga._context = SagaContext.from_dict(ctx_data)
+            # Restore context
+            ctx_data = data.get("context", {})
+            if not isinstance(ctx_data, dict):
+                raise TypeError(f"Expected dict for context, got {type(ctx_data).__name__}")
+            saga._context = SagaContext.from_dict(ctx_data)
 
-        # Restore checkpoints
-        for phase, cp_data in data.get("checkpoints", {}).items():
-            saga._checkpoints[phase] = PhaseCheckpoint.from_dict(cp_data)
+            # Restore checkpoints
+            checkpoints_data = data.get("checkpoints", {})
+            if not isinstance(checkpoints_data, dict):
+                raise TypeError(f"Expected dict for checkpoints, got {type(checkpoints_data).__name__}")
+            for phase, cp_data in checkpoints_data.items():
+                if not isinstance(cp_data, dict):
+                    raise TypeError(f"Expected dict for checkpoint '{phase}', got {type(cp_data).__name__}")
+                saga._checkpoints[phase] = PhaseCheckpoint.from_dict(cp_data)
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            logger.error(f"Failed to deserialize saga for task {task_id[:8]}: {e}")
+            return None
 
         # V12.4.1 Epic 1.3: Publish SAGA_RESUME event to Redis
         if saga._enable_redis and saga._redis_bus:
