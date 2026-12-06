@@ -151,6 +151,11 @@ markers = [
     "integration: marks integration tests requiring external services",
     "rust: marks tests requiring compiled Rust extension",
     "memory_heavy: marks tests that load large models or datasets",
+    "torture: marks Torture Protocol stress and chaos tests",
+    "torture_saga: marks SagaManager torture scenarios",
+    "torture_hive: marks HiveMind integration torture scenarios",
+    "torture_concurrency: marks concurrency torture scenarios",
+    "torture_slow: marks long-running torture scenarios",
 ]
 
 [tool.coverage.run]

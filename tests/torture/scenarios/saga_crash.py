@@ -294,7 +294,7 @@ async def test_cr006_multiple_sagas_same_task_id(saga_dir):
     recovered = await SagaManager.resume_from(saga_dir, task_id)
     assert recovered is not None
     assert "debate" in recovered._checkpoints
-    assert recovered._checkpoints["debate"]["result"]["version"] == 2
+    assert recovered._checkpoints["debate"].result["version"] == 2
 
 
 # ============================================================================

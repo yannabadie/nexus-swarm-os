@@ -138,6 +138,7 @@ async def test_cf003_file_deletion_race(saga_dir, tmp_path):
             agent_file.unlink()
         compensation_called.append("done")
 
+    await saga.checkpoint_phase("analysis", {}, "S0", 0)
     await saga.checkpoint_phase("architecture", {}, "S1", 5, compensation=file_cleanup_compensation)
 
     # Delete file before rollback (simulate race)
@@ -145,7 +146,7 @@ async def test_cf003_file_deletion_race(saga_dir, tmp_path):
         agent_file.unlink()
 
     # Rollback should handle gracefully
-    await saga.rollback_to("analysis")  # Will trigger architecture compensation
+    assert await saga.rollback_to("analysis") is True  # Will trigger architecture compensation
 
     # Compensation should have completed
     assert "done" in compensation_called
@@ -174,15 +175,18 @@ async def test_cf004_compensation_timeout(saga_dir):
         await asyncio.sleep(0.5)  # Simulate slow operation (shorter for test)
         compensation_started.append("done")
 
-    await saga.checkpoint_phase("analysis", {}, "S1", 5, compensation=slow_compensation)
+    await saga.checkpoint_phase("analysis", {}, "S1", 5)
+    saga.update_context(analysis_complete=True)
+    await saga.checkpoint_phase("debate", {}, "S2", 10, compensation=slow_compensation)
 
     # Rollback with slow compensation
-    start = asyncio.get_event_loop().time()
-    await saga.rollback_to("analysis")
-    asyncio.get_event_loop().time() - start
+    start = asyncio.get_running_loop().time()
+    assert await saga.rollback_to("analysis") is True
+    asyncio.get_running_loop().time() - start
 
     # Should complete (compensation ran)
     assert "start" in compensation_started
+    assert "done" in compensation_started
 
 
 # ============================================================================
@@ -209,12 +213,12 @@ async def test_cf005_compensation_creates_files(saga_dir, tmp_path):
         audit_file = audit_dir / "compensation_audit.log"
         audit_file.write_text("Compensation ran at analysis phase")
 
-    await saga.checkpoint_phase("analysis", {}, "S1", 5, compensation=audit_compensation)
+    await saga.checkpoint_phase("analysis", {}, "S1", 5)
     saga.update_context(analysis_complete=True)
-    await saga.checkpoint_phase("debate", {}, "S2", 10)
+    await saga.checkpoint_phase("debate", {}, "S2", 10, compensation=audit_compensation)
 
-    # Rollback triggers compensation
-    await saga.rollback_to("analysis")
+    # Rollback triggers compensation for phases after analysis
+    assert await saga.rollback_to("analysis") is True
 
     # Audit file should exist
     audit_file = audit_dir / "compensation_audit.log"
@@ -242,12 +246,12 @@ async def test_cf006_sync_compensation(saga_dir):
     def sync_compensation():  # Not async!
         compensation_called.append("sync_ran")
 
-    await saga.checkpoint_phase("analysis", {}, "S1", 5, compensation=sync_compensation)
+    await saga.checkpoint_phase("analysis", {}, "S1", 5)
     saga.update_context(analysis_complete=True)
-    await saga.checkpoint_phase("debate", {}, "S2", 10)
+    await saga.checkpoint_phase("debate", {}, "S2", 10, compensation=sync_compensation)
 
-    # Rollback should call sync compensation
-    await saga.rollback_to("analysis")
+    # Rollback should call sync compensation for phases after analysis
+    assert await saga.rollback_to("analysis") is True
 
     assert "sync_ran" in compensation_called
 

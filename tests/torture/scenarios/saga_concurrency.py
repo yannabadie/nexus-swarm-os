@@ -304,7 +304,7 @@ async def test_cc007_persist_while_loading(saga_dir):
 
     async def keep_persisting():
         for i in range(10):
-            saga._checkpoints["analysis"]["result"]["v"] = i + 2
+            saga._checkpoints["analysis"].result["v"] = i + 2
             await saga._persist()
             await asyncio.sleep(0.01)
         results.append("persist_done")
@@ -313,7 +313,7 @@ async def test_cc007_persist_while_loading(saga_dir):
         for _ in range(10):
             recovered = await SagaManager.resume_from(saga_dir, task_id)
             if recovered and "analysis" in recovered._checkpoints:
-                v = recovered._checkpoints["analysis"]["result"].get("v")
+                v = recovered._checkpoints["analysis"].result.get("v")
                 results.append(f"loaded_v{v}")
             await asyncio.sleep(0.01)
 
@@ -354,7 +354,7 @@ async def test_cc008_multiple_managers_same_file(saga_dir):
     recovered = await SagaManager.resume_from(saga_dir, task_id)
     assert recovered is not None
     assert "analysis" in recovered._checkpoints
-    assert recovered._checkpoints["analysis"]["result"]["manager"] in range(5)
+    assert recovered._checkpoints["analysis"].result["manager"] in range(5)
 
 
 # ============================================================================
