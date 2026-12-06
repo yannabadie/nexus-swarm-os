@@ -387,17 +387,31 @@ async def test_hm005_full_pipeline_success(saga_dir):
     saga = SagaManager(saga_dir, "hm005-test", auto_persist=True)
     phases = ["analysis", "debate", "architecture", "execution", "diagnosis", "retry", "consolidation"]
 
+    phase_flags = {
+        "analysis": "analysis_complete",
+        "debate": "debate_complete",
+        "architecture": "architecture_approved",
+        "execution": "execution_complete",
+        "diagnosis": "diagnosis_complete",
+    }
+
     for i, phase in enumerate(phases):
         await saga.checkpoint_phase(phase, {f"{phase}_result": "ok"}, f"S{i + 1}", i * 5)
-        saga.update_context(**{f"{phase}_complete": True})
+        if phase in phase_flags:
+            saga.update_context(**{phase_flags[phase]: True})
 
     # Verify all checkpoints
     assert len(saga._checkpoints) == 7
     for phase in phases:
         assert phase in saga._checkpoints
 
-    # Verify context
-    assert saga._saga_context.get("consolidation_complete") is True
+    # Verify context and terminal recovery point
+    assert saga.context.analysis_complete is True
+    assert saga.context.debate_complete is True
+    assert saga.context.architecture_approved is True
+    assert saga.context.execution_complete is True
+    assert saga.context.diagnosis_complete is True
+    assert saga.recovery_point == "consolidation"
 
 
 # ============================================================================
@@ -741,8 +755,8 @@ async def test_hm014_context_truncation(saga_dir):
         "execution", {"context_items": truncated_to, "truncated": True}, "S4", context_index=truncated_to
     )
 
-    assert saga._checkpoints["analysis"]["context_index"] == context_items
-    assert saga._checkpoints["execution"]["context_index"] == truncated_to
+    assert saga._checkpoints["analysis"].context_index == context_items
+    assert saga._checkpoints["execution"].context_index == truncated_to
 
 
 # ============================================================================
@@ -846,8 +860,10 @@ async def test_hm017_stagnation_hotswap_checkpoint(saga_dir):
         # Update checkpoint
         await saga.checkpoint_phase("execution", {"lead": new_lead, "step": 2, "hot_swapped": True}, "S4", 25)
 
-    assert saga._saga_context["current_lead"] == "claude"
-    assert saga._saga_context["hot_swap_occurred"] is True
+    execution_cp = saga.get_checkpoint("execution")
+    assert execution_cp is not None
+    assert execution_cp.result["lead"] == "claude"
+    assert execution_cp.result["hot_swapped"] is True
 
 
 # ============================================================================
@@ -883,7 +899,9 @@ async def test_hm018_phase_skip(saga_dir):
     await saga.checkpoint_phase("architecture", {}, "S3", 15)
 
     assert "debate" not in saga._checkpoints
-    assert saga._saga_context.get("debate_skipped") is True
+    assert saga.context.debate_skipped is True
+    can_enter, _ = saga.can_enter_phase("architecture")
+    assert can_enter is True
 
 
 # ============================================================================
@@ -986,10 +1004,15 @@ async def test_hm021_multi_retry_exhaustion(saga_dir):
 
     # Max retries exhausted
     final_state = HiveMindState.HIVE_FAILED
-    saga.update_context(final_state=final_state.value, retries_exhausted=True)
+    saga.update_context(retry_exhausted=True)
 
-    assert saga._saga_context["retry_attempt"] == max_retries
-    assert saga._saga_context["retries_exhausted"] is True
+    last_retry_cp = saga.get_checkpoint(f"retry_{max_retries - 1}")
+    assert last_retry_cp is not None
+    assert last_retry_cp.result["attempt"] == max_retries
+    assert saga.context.retry_exhausted is True
+    can_enter, _ = saga.can_enter_phase("consolidation")
+    assert can_enter is True
+    assert final_state == HiveMindState.HIVE_FAILED
 
 
 # ============================================================================
@@ -1014,14 +1037,16 @@ async def test_hm022_resume_from_architecture(saga_dir):
     await saga.checkpoint_phase("debate", {}, "S2", 10)
     saga.update_context(debate_complete=True)
     await saga.checkpoint_phase("architecture", {"plan": "ready"}, "S3", 15)
-    saga.update_context(architecture_complete=True)
+    saga.update_context(architecture_approved=True)
 
     # Simulate crash and resume
     recovered = await SagaManager.resume_from(saga_dir, "hm022-test")
 
     assert recovered is not None
     assert recovered.recovery_point == "architecture"
-    assert recovered._saga_context.get("architecture_complete") is True
+    assert recovered.context.architecture_approved is True
+    can_enter, _ = recovered.can_enter_phase("execution")
+    assert can_enter is True
     # Should continue from execution phase
     assert "execution" not in recovered._checkpoints
 
@@ -1092,7 +1117,7 @@ async def test_hm024_partial_step_completion(saga_dir):
     )
 
     assert len(completed_steps) == 3
-    assert saga._checkpoints["execution"]["result"]["failed_at"] == "step4"
+    assert saga._checkpoints["execution"].result["failed_at"] == "step4"
 
 
 # ============================================================================
@@ -1157,8 +1182,8 @@ async def test_hm026_context_isolation(saga_dir):
     await saga.checkpoint_phase("debate", {"phase_data": "debate_only"}, "S2", 10)
 
     # Verify isolation
-    analysis_result = saga._checkpoints["analysis"]["result"]
-    debate_result = saga._checkpoints["debate"]["result"]
+    analysis_result = saga._checkpoints["analysis"].result
+    debate_result = saga._checkpoints["debate"].result
 
     assert analysis_result["phase_data"] == "analysis_only"
     assert debate_result["phase_data"] == "debate_only"
@@ -1242,7 +1267,7 @@ async def test_hm028_consolidation_conflict(saga_dir):
     )
 
     assert has_conflict
-    assert saga._checkpoints["consolidation"]["result"]["needs_user_decision"]
+    assert saga._checkpoints["consolidation"].result["needs_user_decision"]
 
 
 # ============================================================================
@@ -1286,7 +1311,7 @@ async def test_hm029_cascading_failures(saga_dir):
         25,
     )
 
-    assert saga._checkpoints["diagnosis"]["result"]["root_cause_phase"] == "architecture"
+    assert saga._checkpoints["diagnosis"].result["root_cause_phase"] == "architecture"
 
 
 # ============================================================================

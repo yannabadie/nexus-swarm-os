@@ -352,7 +352,9 @@ async def test_ce009_unicode_context(saga_dir):
     assert recovered is not None
 
     # Unicode should be preserved
-    result = recovered._checkpoints["analysis"]["result"]
+    checkpoint = recovered.get_checkpoint("analysis")
+    assert checkpoint is not None
+    result = checkpoint.result
     assert "emoji" in result
 
 
