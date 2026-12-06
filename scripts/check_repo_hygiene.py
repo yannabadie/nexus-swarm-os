@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_AGENT_CARD_URL = "https://github.com/yannabadie/NEXUS/tree/NX-CG"
+EXPECTED_AGENT_CARD_URL = "https://github.com/yannabadie/nexus-swarm-os/tree/NX-CG"
 FORBIDDEN_TRACKED_FILES = {"workspace_registry.json"}
 PATH_SCANNED_METADATA = {
     ".env.example",
