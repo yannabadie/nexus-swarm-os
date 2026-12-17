@@ -59,6 +59,599 @@ class CommandAnalysis:
     blocked_reason: str | None = None
 
 
+SAFE_POSITIONAL_ARGUMENT_RE = re.compile(r"^[^\x00-\x1f\x7f]+$")
+
+
+@dataclass(frozen=True)
+class ExecutableRule:
+    """
+    Explicit allowlist rule for one executable.
+
+    Every argument of an allowlisted command must either match an explicitly
+    listed option, match one of the option patterns, or be a validated
+    positional argument. Anything else is rejected.
+    """
+
+    allowed_options: frozenset[str] = frozenset()
+    option_patterns: tuple[re.Pattern[str], ...] = ()
+    short_cluster_chars: frozenset[str] = frozenset()
+    blocked_options: tuple[re.Pattern[str], ...] = ()
+    max_positional: int | None = None
+    positional_pattern: re.Pattern[str] = SAFE_POSITIONAL_ARGUMENT_RE
+    subcommands: dict[str, "ExecutableRule"] | None = None
+
+    def validate(self, args: list[str], executable: str) -> tuple[bool, str | None]:
+        """Validate command arguments against this rule."""
+        if self.subcommands is not None:
+            if not args:
+                return False, f"Missing subcommand for {executable}"
+            subcommand = args[0]
+            if subcommand.startswith("-"):
+                return False, f"Global option not allowed for {executable}: {subcommand}"
+            rule = self.subcommands.get(subcommand)
+            if rule is None:
+                return False, f"Blocked subcommand for {executable}: {subcommand}"
+            return rule._validate_tokens(args[1:], f"{executable} {subcommand}")
+        return self._validate_tokens(args, executable)
+
+    def _validate_tokens(self, args: list[str], label: str) -> tuple[bool, str | None]:
+        positional_count = 0
+        options_ended = False
+
+        for token in args:
+            if not options_ended and token == "--":
+                options_ended = True
+                continue
+
+            if not options_ended and token.startswith("-") and token != "-":
+                for pattern in self.blocked_options:
+                    if pattern.search(token):
+                        return False, f"Blocked option for {label}: {token}"
+                if token in self.allowed_options:
+                    continue
+                if any(pattern.fullmatch(token) for pattern in self.option_patterns):
+                    continue
+                if not token.startswith("--"):
+                    cluster = token[1:]
+                    if cluster and all(char in self.short_cluster_chars for char in cluster):
+                        continue
+                return False, f"Option not allowed for {label}: {token}"
+
+            if not self.positional_pattern.fullmatch(token):
+                return False, f"Argument not allowed for {label}: {token!r}"
+            positional_count += 1
+            if self.max_positional is not None and positional_count > self.max_positional:
+                return False, f"Too many arguments for {label}"
+
+        return True, None
+
+
+def _rx(*patterns: str) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(pattern) for pattern in patterns)
+
+
+GIT_BLOCKED_OPTION_PATTERNS = _rx(
+    r"^--output(=|$)",
+    r"^--ext-diff$",
+    r"^--upload-pack(=|$)",
+    r"^--exec(=|$)",
+    r"^-c",
+    r"^--config-env(=|$)",
+    r"^--git-dir(=|$)",
+    r"^--work-tree(=|$)",
+    r"^--exec-path(=|$)",
+)
+
+GIT_SAFE_SUBCOMMANDS: dict[str, ExecutableRule] = {
+    "status": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-s",
+                "-b",
+                "-z",
+                "--short",
+                "--branch",
+                "--porcelain",
+                "--porcelain=v1",
+                "--porcelain=v2",
+                "--long",
+                "--ignored",
+                "--ignored=matching",
+                "--ignored=traditional",
+                "--ignored=no",
+                "--untracked-files=all",
+                "--untracked-files=normal",
+                "--untracked-files=no",
+                "--no-renames",
+                "--renames",
+                "--ahead-behind",
+                "--no-ahead-behind",
+                "--null",
+                "--show-stash",
+            }
+        ),
+        option_patterns=_rx(r"^-u(all|normal|no)$", r"^--column(=.*)?$"),
+        short_cluster_chars=frozenset("sbz"),
+        blocked_options=GIT_BLOCKED_OPTION_PATTERNS,
+    ),
+    "diff": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--dirstat",
+                "--name-only",
+                "--name-status",
+                "--summary",
+                "--patch",
+                "-p",
+                "-u",
+                "--cached",
+                "--staged",
+                "--no-color",
+                "--color",
+                "--check",
+                "--quiet",
+                "-q",
+                "--exit-code",
+                "--word-diff",
+                "--no-ext-diff",
+                "--ignore-space-change",
+                "-b",
+                "--ignore-all-space",
+                "-w",
+                "--ignore-blank-lines",
+                "--no-renames",
+                "--find-renames",
+                "-M",
+                "--raw",
+                "--full-index",
+                "--abbrev",
+                "--unified",
+                "-U",
+                "--diff-filter",
+            }
+        ),
+        option_patterns=_rx(
+            r"^--color=(never|auto|always)$",
+            r"^--unified=\d+$",
+            r"^-U\d+$",
+            r"^--stat(=.+)?$",
+            r"^--diff-filter=[ACDMRTUXB*]+$",
+            r"^--abbrev(=?\d*)$",
+            r"^--word-diff=(color|plain|porcelain|none)$",
+        ),
+        short_cluster_chars=frozenset("puwbqM"),
+        blocked_options=GIT_BLOCKED_OPTION_PATTERNS,
+    ),
+    "log": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "--oneline",
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--name-only",
+                "--name-status",
+                "--patch",
+                "-p",
+                "--no-color",
+                "--color",
+                "--decorate",
+                "--graph",
+                "--all",
+                "--reverse",
+                "--first-parent",
+                "--follow",
+                "--no-merges",
+                "--merges",
+                "--max-count",
+                "-n",
+                "--since",
+                "--until",
+                "--after",
+                "--before",
+                "--author",
+                "--grep",
+                "--abbrev-commit",
+                "--no-abbrev-commit",
+                "--full-history",
+                "--simplify-merges",
+                "--ancestry-path",
+                "--cherry-pick",
+                "--no-patch",
+                "-s",
+            }
+        ),
+        option_patterns=_rx(
+            r"^-\d+$",
+            r"^-n\d+$",
+            r"^--max-count=\d+$",
+            r"^--since=.+$",
+            r"^--until=.+$",
+            r"^--after=.+$",
+            r"^--before=.+$",
+            r"^--author=.+$",
+            r"^--grep=.+$",
+            r"^--color=(never|auto|always)$",
+            r"^--decorate=(short|full|auto|no)$",
+            r"^--pretty=(oneline|short|medium|full|fuller|raw)$",
+        ),
+        short_cluster_chars=frozenset("psn"),
+        blocked_options=GIT_BLOCKED_OPTION_PATTERNS,
+    ),
+    "show": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--name-only",
+                "--name-status",
+                "--summary",
+                "--patch",
+                "-p",
+                "--no-color",
+                "--color",
+                "--oneline",
+                "--abbrev-commit",
+                "--no-abbrev-commit",
+                "--no-patch",
+                "-s",
+                "--pretty",
+            }
+        ),
+        option_patterns=_rx(
+            r"^--color=(never|auto|always)$",
+            r"^--pretty=(oneline|short|medium|full|fuller|raw)$",
+        ),
+        short_cluster_chars=frozenset("ps"),
+        blocked_options=GIT_BLOCKED_OPTION_PATTERNS,
+    ),
+}
+
+
+def validate_git_subcommand_args(operation: str, args: list[str]) -> tuple[bool, str | None]:
+    """Validate git arguments against the shared read-only allowlist."""
+    rule = GIT_SAFE_SUBCOMMANDS.get(operation)
+    if rule is None:
+        return False, f"Blocked subcommand for git: {operation}"
+    return rule.validate(args, f"git {operation}")
+
+
+_TAR_BLOCKED_OPTIONS = _rx(
+    r"^-I",
+    r"^-F",
+    r"^--checkpoint-action(=|$)",
+    r"^--to-command(=|$)",
+    r"^--use-compress-program(=|$)",
+    r"^--rmt-command(=|$)",
+    r"^--rsh-command(=|$)",
+    r"^--info-script(=|$)",
+    r"^--new-volume-script(=|$)",
+    r"^--checkpoint(=|$)",
+    r"^--volno-file(=|$)",
+)
+
+
+# Explicit command allowlist (binary + subcommands + options). Anything not
+# listed here is rejected, regardless of the legacy denylist below.
+EXECUTABLE_ALLOWLIST: dict[str, ExecutableRule] = {
+    "ls": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "--all",
+                "--almost-all",
+                "--long",
+                "--human-readable",
+                "--reverse",
+                "--recursive",
+                "--directory",
+                "--color=never",
+                "--full-time",
+            }
+        ),
+        option_patterns=_rx(r"^--color=(never|auto)$"),
+        short_cluster_chars=frozenset("alhrtS1dFAR"),
+    ),
+    "pwd": ExecutableRule(
+        allowed_options=frozenset({"-L", "-P", "--logical", "--physical"}),
+        max_positional=0,
+    ),
+    "echo": ExecutableRule(
+        allowed_options=frozenset({"-n", "-e", "-E"}),
+        short_cluster_chars=frozenset("neE"),
+    ),
+    "cat": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-n",
+                "-b",
+                "-s",
+                "-v",
+                "-e",
+                "-t",
+                "-A",
+                "--number",
+                "--number-nonblank",
+                "--squeeze-blank",
+                "--show-all",
+                "--show-ends",
+                "--show-tabs",
+                "--show-nonprinting",
+            }
+        ),
+        short_cluster_chars=frozenset("nbsvetAuE"),
+    ),
+    "head": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-n",
+                "-c",
+                "-q",
+                "-v",
+                "--lines",
+                "--bytes",
+                "--quiet",
+                "--silent",
+                "--verbose",
+            }
+        ),
+        option_patterns=_rx(r"^-n\d+$", r"^-c\d+$", r"^--lines=\d+$", r"^--bytes=\d+$"),
+    ),
+    "tail": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-n",
+                "-c",
+                "-q",
+                "-v",
+                "--lines",
+                "--bytes",
+                "--quiet",
+                "--silent",
+                "--verbose",
+            }
+        ),
+        option_patterns=_rx(r"^-n\d+$", r"^-c\d+$", r"^--lines=\d+$", r"^--bytes=\d+$"),
+    ),
+    "wc": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-l",
+                "-w",
+                "-c",
+                "-m",
+                "-L",
+                "--lines",
+                "--words",
+                "--bytes",
+                "--chars",
+                "--max-line-length",
+            }
+        ),
+        short_cluster_chars=frozenset("lwcmL"),
+    ),
+    "sort": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-n",
+                "-r",
+                "-u",
+                "-f",
+                "-b",
+                "-i",
+                "-k",
+                "-t",
+                "--numeric-sort",
+                "--reverse",
+                "--unique",
+                "--ignore-case",
+                "--key",
+                "--field-separator",
+            }
+        ),
+        option_patterns=_rx(r"^-k\d+(,\d+)?$", r"^--key=.+$", r"^-t.$", r"^--field-separator=.+$"),
+        blocked_options=_rx(r"^-o", r"^--output(=|$)"),
+        short_cluster_chars=frozenset("nrufbi"),
+    ),
+    "uniq": ExecutableRule(
+        allowed_options=frozenset({"-c", "-d", "-u", "-i", "--count", "--repeated", "--unique", "--ignore-case"}),
+        short_cluster_chars=frozenset("cdui"),
+    ),
+    "grep": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-i",
+                "-v",
+                "-w",
+                "-x",
+                "-n",
+                "-r",
+                "-R",
+                "-l",
+                "-L",
+                "-c",
+                "-E",
+                "-F",
+                "-G",
+                "-H",
+                "-h",
+                "-s",
+                "-q",
+                "-e",
+                "-f",
+                "-A",
+                "-B",
+                "-C",
+                "-m",
+                "--ignore-case",
+                "--invert-match",
+                "--word-regexp",
+                "--line-regexp",
+                "--line-number",
+                "--recursive",
+                "--files-with-matches",
+                "--files-without-match",
+                "--count",
+                "--extended-regexp",
+                "--fixed-strings",
+                "--basic-regexp",
+                "--with-filename",
+                "--no-filename",
+                "--no-messages",
+                "--quiet",
+                "--regexp",
+                "--file",
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-count",
+                "--color",
+                "--include",
+                "--exclude",
+                "--exclude-dir",
+            }
+        ),
+        option_patterns=_rx(
+            r"^-[ABCm]\d+$",
+            r"^--(after-context|before-context|context|max-count)=\d+$",
+            r"^--(include|exclude|exclude-dir)=.+$",
+            r"^--color=(never|auto)$",
+        ),
+    ),
+    "rg": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-n",
+                "-i",
+                "-v",
+                "-w",
+                "-x",
+                "-l",
+                "-c",
+                "-F",
+                "-S",
+                "-s",
+                "-H",
+                "-h",
+                "-q",
+                "-t",
+                "-g",
+                "-A",
+                "-B",
+                "-C",
+                "-m",
+                "--line-number",
+                "--ignore-case",
+                "--invert-match",
+                "--word-regexp",
+                "--fixed-strings",
+                "--smart-case",
+                "--files-with-matches",
+                "--count",
+                "--files",
+                "--hidden",
+                "--no-ignore",
+                "--color",
+                "--type",
+                "--glob",
+                "--max-count",
+                "--after-context",
+                "--before-context",
+                "--context",
+            }
+        ),
+        option_patterns=_rx(
+            r"^-[ABCm]\d+$",
+            r"^--(after-context|before-context|context|max-count)=\d+$",
+            r"^--(type|glob)=.+$",
+            r"^--color=(never|auto)$",
+        ),
+        blocked_options=_rx(r"^--pre(=|$)", r"^--pre-glob(=|$)", r"^--hostname-bin(=|$)"),
+    ),
+    "find": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-name",
+                "-iname",
+                "-type",
+                "-maxdepth",
+                "-mindepth",
+                "-path",
+                "-ipath",
+                "-not",
+                "-a",
+                "-and",
+                "-o",
+                "-or",
+                "-print",
+                "-print0",
+                "-empty",
+                "-mtime",
+                "-size",
+                "-newer",
+                "-perm",
+                "-L",
+                "-P",
+                "-H",
+                "-depth",
+                "-true",
+                "-false",
+                "-regextype",
+                "-regex",
+                "-iregex",
+            }
+        ),
+        blocked_options=_rx(
+            r"^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls|printf)$",
+            r"^-fprint",
+        ),
+    ),
+    "git": ExecutableRule(
+        subcommands=GIT_SAFE_SUBCOMMANDS,
+        blocked_options=GIT_BLOCKED_OPTION_PATTERNS,
+    ),
+    "tar": ExecutableRule(
+        allowed_options=frozenset(
+            {
+                "-c",
+                "-x",
+                "-t",
+                "-f",
+                "-v",
+                "-z",
+                "-j",
+                "-J",
+                "-C",
+                "--create",
+                "--extract",
+                "--get",
+                "--list",
+                "--file",
+                "--verbose",
+                "--gzip",
+                "--bzip2",
+                "--xz",
+                "--directory",
+            }
+        ),
+        option_patterns=_rx(r"^--(file|directory)=.+$"),
+        short_cluster_chars=frozenset("ctxfvzjJC"),
+        blocked_options=_TAR_BLOCKED_OPTIONS,
+    ),
+    "python": ExecutableRule(
+        allowed_options=frozenset({"--version", "-V"}),
+        max_positional=0,
+    ),
+    "python3": ExecutableRule(
+        allowed_options=frozenset({"--version", "-V"}),
+        max_positional=0,
+    ),
+}
+
+
 class ExecutionPolicy:
     """
     Security policy for command execution and path access.
@@ -72,7 +665,9 @@ class ExecutionPolicy:
     Thread-safe: All methods are stateless validations.
     """
 
-    # Dangerous executables - ALWAYS blocked
+    # Legacy denylist kept as defense-in-depth documentation. The effective
+    # gate is EXECUTABLE_ALLOWLIST below: any binary not explicitly allowlisted
+    # is rejected, including interpreters that used to slip past the denylist.
     BLOCKED_EXECUTABLES: set[str] = {
         # Network tools (potential exfiltration)
         "nc",
@@ -108,6 +703,16 @@ class ExecutionPolicy:
         "powershell",
         "pwsh",
         "cmd.exe",
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "ksh",
+        "env",
+        "xargs",
+        "awk",
+        "sed",
+        "lua",
         # System manipulation
         "systemctl",
         "service",
@@ -186,22 +791,11 @@ class ExecutionPolicy:
         "$",  # Variable expansion
     }
 
-    # Executables allowed with shell features (carefully controlled)
-    ALLOWED_COMPLEX_EXECUTABLES: set[str] = {
-        "grep",
-        "rg",
-        "ripgrep",  # Search with pipe
-        "cat",
-        "head",
-        "tail",  # File viewing with pipe
-        "sort",
-        "uniq",
-        "wc",  # Text processing
-        "find",  # File finding (limited)
-        "ls",
-        "dir",  # Listing with pipe
-        "echo",  # Output
-    }
+    # Explicit allowlist: binary -> allowed subcommands/options.
+    ALLOWED_EXECUTABLES: dict[str, ExecutableRule] = EXECUTABLE_ALLOWLIST
+
+    # Backwards-compatible alias for callers that referenced the old attribute.
+    ALLOWED_COMPLEX_EXECUTABLES: set[str] = set(EXECUTABLE_ALLOWLIST)
 
     def __init__(self, workspace_path: Path):
         """
@@ -245,9 +839,68 @@ class ExecutionPolicy:
 
         return True, None
 
+    def _blocked(
+        self,
+        executable: str,
+        arguments: list[str],
+        reason: str,
+        requires_shell: bool = False,
+    ) -> CommandAnalysis:
+        return CommandAnalysis(
+            command_type=CommandType.BLOCKED,
+            executable=executable,
+            arguments=arguments,
+            requires_shell=requires_shell,
+            blocked_reason=reason,
+        )
+
+    def _tokenize(self, command: str) -> list[tuple[str, bool]] | None:
+        """
+        Tokenize a command and tag unquoted shell operators.
+
+        Returns None when the command cannot be parsed.
+        """
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;<>()")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens: list[tuple[str, bool]] = []
+        try:
+            for token in lexer:
+                is_operator = bool(token) and all(char in "|&;<>()" for char in token)
+                tokens.append((token, is_operator))
+        except ValueError:
+            return None
+        return tokens
+
+    def _validate_segment(self, tokens: list[str]) -> tuple[str, list[str], str | None]:
+        """Validate one command segment against the allowlist."""
+        executable = tokens[0]
+        lowered = executable.lower()
+
+        if "/" in executable or "\\" in executable:
+            return executable, tokens[1:], f"Blocked executable path: {executable}"
+
+        executable_name = Path(lowered).name
+        if executable_name in self.BLOCKED_EXECUTABLES:
+            return executable, tokens[1:], f"Blocked executable: {executable_name}"
+
+        rule = self.ALLOWED_EXECUTABLES.get(executable_name)
+        if rule is None:
+            return executable, tokens[1:], f"Blocked executable (not in allowlist): {executable_name}"
+
+        is_valid, error = rule.validate(tokens[1:], executable_name)
+        if not is_valid:
+            return executable, tokens[1:], error
+
+        return executable, tokens[1:], None
+
     def analyze_command(self, command: str) -> CommandAnalysis:
         """
         Analyze command to determine execution strategy.
+
+        Only commands explicitly present in EXECUTABLE_ALLOWLIST are accepted.
+        Pipelines (`|`) are accepted when every segment passes the allowlist;
+        any other shell operator is rejected.
 
         Args:
             command: Shell command string
@@ -257,81 +910,58 @@ class ExecutionPolicy:
         """
         command = command.strip()
 
-        # Check for shell metacharacters
-        has_shell_features = any(meta in command for meta in self.SHELL_METACHARACTERS)
+        tokens = self._tokenize(command)
+        if tokens is None:
+            return self._blocked("", [], "Malformed command (unparseable)", requires_shell=True)
+        if not tokens:
+            return self._blocked("", [], "Empty command")
 
-        # Try to parse command
-        try:
-            parts = shlex.split(command)
-        except ValueError:
-            # Unparseable command (unbalanced quotes, etc.)
-            return CommandAnalysis(
-                command_type=CommandType.BLOCKED,
-                executable="",
-                arguments=[],
-                requires_shell=True,
-                blocked_reason="Malformed command (unparseable)",
-            )
-
-        if not parts:
-            return CommandAnalysis(
-                command_type=CommandType.BLOCKED,
-                executable="",
-                arguments=[],
-                requires_shell=False,
-                blocked_reason="Empty command",
-            )
-
-        executable = parts[0].lower()
-
-        # Strip path from executable for checking
-        executable_name = Path(executable).name.lower()
-
-        # Check if executable is blocked
-        if executable_name in self.BLOCKED_EXECUTABLES:
-            return CommandAnalysis(
-                command_type=CommandType.BLOCKED,
-                executable=executable,
-                arguments=parts[1:],
-                requires_shell=has_shell_features,
-                blocked_reason=f"Blocked executable: {executable_name}",
-            )
-
-        # Check for rm with dangerous patterns
-        if executable_name == "rm":
-            args_str = " ".join(parts[1:])
-            if re.search(r"-r.*-f|f.*-r|rf|fr", args_str) and any(
-                dangerous in args_str for dangerous in ["/", "~", "..", "*"]
-            ):
-                # rm -rf is dangerous with dangerous target
-                return CommandAnalysis(
-                    command_type=CommandType.BLOCKED,
-                    executable=executable,
-                    arguments=parts[1:],
-                    requires_shell=has_shell_features,
-                    blocked_reason="Dangerous rm command",
-                )
-
-        # Determine command type
-        if has_shell_features:
-            # Check if this complex command is allowed
-            if executable_name in self.ALLOWED_COMPLEX_EXECUTABLES:
-                return CommandAnalysis(
-                    command_type=CommandType.COMPLEX, executable=executable, arguments=parts[1:], requires_shell=True
-                )
+        segments: list[list[str]] = [[]]
+        has_pipeline = False
+        for token, is_operator in tokens:
+            if is_operator:
+                if token != "|":
+                    return self._blocked(
+                        "",
+                        [],
+                        f"Shell operator not allowed: {token}",
+                        requires_shell=True,
+                    )
+                if not segments[-1]:
+                    return self._blocked("", [], "Empty command segment", requires_shell=True)
+                segments.append([])
+                has_pipeline = True
             else:
-                # Complex command with non-allowed executable
-                return CommandAnalysis(
-                    command_type=CommandType.BLOCKED,
-                    executable=executable,
-                    arguments=parts[1:],
-                    requires_shell=True,
-                    blocked_reason=f"Shell features not allowed for: {executable_name}",
-                )
+                segments[-1].append(token)
 
-        # Simple command - can use shell=False
+        if not segments[-1]:
+            return self._blocked("", [], "Empty command segment", requires_shell=True)
+
+        first_executable = ""
+        first_arguments: list[str] = []
+        for index, segment in enumerate(segments):
+            if not segment:
+                return self._blocked("", [], "Empty command segment", requires_shell=has_pipeline)
+            executable, arguments, error = self._validate_segment(segment)
+            if index == 0:
+                first_executable = executable
+                first_arguments = arguments
+            if error:
+                return self._blocked(executable, arguments, error, requires_shell=has_pipeline)
+
+        if has_pipeline:
+            return CommandAnalysis(
+                command_type=CommandType.COMPLEX,
+                executable=first_executable,
+                arguments=first_arguments,
+                requires_shell=True,
+            )
+
         return CommandAnalysis(
-            command_type=CommandType.SIMPLE, executable=executable, arguments=parts[1:], requires_shell=False
+            command_type=CommandType.SIMPLE,
+            executable=first_executable,
+            arguments=first_arguments,
+            requires_shell=False,
         )
 
     def is_path_allowed(self, path: Path, operation: str = "read") -> bool:

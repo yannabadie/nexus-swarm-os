@@ -116,6 +116,45 @@ class TestDockerCommandBuilder:
         assert DEFAULT_SANDBOX_IMAGE in cmd
 
 
+class TestDockerHardening:
+    """NEXUS-REV-03: container hardening flags and pinned image digest."""
+
+    def test_cap_drop_all(self, sandbox):
+        """All Linux capabilities should be dropped."""
+        cmd = sandbox._build_docker_command("echo hello")
+        assert "--cap-drop=ALL" in cmd
+
+    def test_non_root_user(self, sandbox):
+        """Container should run as nobody:nogroup, never root."""
+        cmd = sandbox._build_docker_command("echo hello")
+        assert "--user=65534:65534" in cmd
+
+    def test_no_root_user_flag(self, sandbox):
+        """Explicit root user must not be requested."""
+        cmd = sandbox._build_docker_command("echo hello")
+        assert "--user=0:0" not in cmd
+        assert "0:0" not in " ".join(arg for arg in cmd if arg.startswith("--user"))
+
+    def test_default_image_pinned_by_digest(self):
+        """Default image must be pinned with a sha256 digest."""
+        assert DEFAULT_SANDBOX_IMAGE.startswith("python:3.13-slim@sha256:")
+        digest = DEFAULT_SANDBOX_IMAGE.split("@sha256:", 1)[1]
+        assert len(digest) == 64
+        int(digest, 16)  # valid hex digest
+
+    def test_digest_image_used_in_command(self, sandbox):
+        """Built docker command must use the pinned digest image."""
+        cmd = sandbox._build_docker_command("echo hello")
+        assert cmd[-4] == DEFAULT_SANDBOX_IMAGE
+
+    def test_image_remains_configurable(self, tmp_path):
+        """Operators can override the image (e.g. for a new digest)."""
+        custom = "python:3.13-slim@sha256:" + "a" * 64
+        handler = SandboxHandler(tmp_path, image=custom)
+        cmd = handler._build_docker_command("echo hello")
+        assert custom in cmd
+
+
 class TestSandboxExecution:
     """Test execution behavior."""
 

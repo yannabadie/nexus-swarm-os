@@ -14,8 +14,12 @@ Security Layers:
 
 from __future__ import annotations
 
+import hmac
 import logging
+import secrets
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +29,59 @@ from core.security_pkg.security.execution_policy import CommandType, ExecutionPo
 from .base import BaseHandler, ToolResult
 
 logger = logging.getLogger(__name__)
+
+
+class HostExecutionApprovalGuard:
+    """
+    Server-side per-call approval tokens for validated host execution.
+
+    Tokens are bound to one exact command, expire quickly and are consumed
+    exactly once. The MCP server only mints a token after an explicit
+    confirmation (for example via MCP elicitation); direct callers must call
+    :meth:`BashHandler.issue_host_approval` for each approved command.
+    """
+
+    def __init__(self, ttl_seconds: float = 120.0, max_pending: int = 128):
+        self._ttl_seconds = ttl_seconds
+        self._max_pending = max_pending
+        self._tokens: dict[str, tuple[str, float]] = {}
+        self._lock = threading.Lock()
+
+    def _purge_expired_locked(self, now: float) -> None:
+        expired = [token for token, (_, expires_at) in self._tokens.items() if expires_at <= now]
+        for token in expired:
+            self._tokens.pop(token, None)
+
+    def issue(self, command: str) -> str:
+        """Mint a single-use approval token bound to ``command``."""
+        normalized = command.strip()
+        if not normalized:
+            raise ValueError("Cannot approve an empty command")
+        token = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self._lock:
+            self._purge_expired_locked(now)
+            if len(self._tokens) >= self._max_pending:
+                oldest = min(self._tokens, key=lambda key: self._tokens[key][1])
+                self._tokens.pop(oldest, None)
+            self._tokens[token] = (normalized, now + self._ttl_seconds)
+        return token
+
+    def consume(self, token: str | None, command: str) -> bool:
+        """Consume an approval token, validating expiry and command binding."""
+        if not token or not isinstance(token, str):
+            return False
+        normalized = command.strip()
+        now = time.monotonic()
+        with self._lock:
+            self._purge_expired_locked(now)
+            entry = self._tokens.pop(token, None)
+        if entry is None:
+            return False
+        approved_command, expires_at = entry
+        if expires_at <= now:
+            return False
+        return hmac.compare_digest(approved_command, normalized)
 
 
 class BashHandler(BaseHandler):
@@ -40,6 +97,7 @@ class BashHandler(BaseHandler):
         validation_service: Any | None = None,
         execution_policy: ExecutionPolicy | None = None,
         timeout: float = None,
+        approval_guard: HostExecutionApprovalGuard | None = None,
     ):
         """
         Initialize bash handler.
@@ -49,10 +107,12 @@ class BashHandler(BaseHandler):
             validation_service: Optional ValidationService
             execution_policy: Optional ExecutionPolicy (created if None)
             timeout: Command timeout in seconds
+            approval_guard: Optional per-call host execution approval guard
         """
         super().__init__(workspace_path, validation_service)
         self.execution_policy = execution_policy or ExecutionPolicy(workspace_path)
         self.timeout = timeout or TIMEOUTS.BASH_COMMAND
+        self.approval_guard = approval_guard or HostExecutionApprovalGuard()
 
         # V12.4 PHASE 3: Sandbox delegation with production enforcement
         self._sandbox = None
@@ -102,6 +162,14 @@ class BashHandler(BaseHandler):
     def effective_mode(self) -> str:
         """Return the active execution mode exposed to callers and MCP docs."""
         return self._effective_mode
+
+    def requires_host_approval(self) -> bool:
+        """True when the next call would run on the host and needs approval."""
+        return self._sandbox is None
+
+    def issue_host_approval(self, command: str) -> str:
+        """Mint a per-call approval token for a validated host command."""
+        return self.approval_guard.issue(command)
 
     @property
     def tool_name(self) -> str:
@@ -164,6 +232,20 @@ class BashHandler(BaseHandler):
                 status="BLOCKED",
                 output="",
                 error=f"[SECURITY] {analysis.blocked_reason}. Command: {command[:80]}...",
+            )
+
+        # SECURITY LAYER 3: Explicit per-call approval (bound, single-use token).
+        # An environment flag alone is never sufficient to run on the host.
+        approval_token = args.get("approval_token")
+        if not self.approval_guard.consume(approval_token, command):
+            return ToolResult(
+                tool_name=self.tool_name,
+                status="BLOCKED",
+                output="",
+                error=(
+                    "Validated host execution requires explicit per-call approval "
+                    "(MCP elicitation or a server-issued approval token)."
+                ),
             )
 
         try:

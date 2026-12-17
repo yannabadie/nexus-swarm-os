@@ -47,8 +47,10 @@ from .base import BaseHandler, ToolResult
 
 logger = logging.getLogger(__name__)
 
-# Default sandbox image (slim Python with common tools)
-DEFAULT_SANDBOX_IMAGE = "python:3.13-slim"
+# Default sandbox image (slim Python with common tools), pinned by manifest-list
+# digest verified against the Docker Hub registry for tag `python:3.13-slim`.
+# Override via the `image` constructor argument when a different digest is needed.
+DEFAULT_SANDBOX_IMAGE = "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
 
 
 class SandboxHandler(BaseHandler):
@@ -194,7 +196,9 @@ class SandboxHandler(BaseHandler):
             "--tmpfs=/tmp:rw,noexec,nosuid,size=64m",  # Writable /tmp (limited)
             f"--memory={self._memory_limit}",  # Memory cap
             f"--cpus={self._cpu_limit}",  # CPU cap
+            "--cap-drop=ALL",  # Drop all Linux capabilities
             "--security-opt=no-new-privileges",  # No privilege escalation
+            "--user=65534:65534",  # Run as non-root nobody:nogroup
             "--pids-limit=128",  # Process count limit
             f"--stop-timeout={int(self._timeout)}",  # Graceful stop timeout
         ]
