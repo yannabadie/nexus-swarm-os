@@ -277,7 +277,9 @@ NEXUS ships with a layered security stack, all active by default:
 | Network | **SSRF Blocklist** | OWASP-compliant URL filtering for `web_fetch` |
 | RAG | **Spotlighting** | Data-marking defense against RAG context injection |
 
-Execution runs in Docker sandbox by default. Host execution is opt-in via `NEXUS_FF_HOST_EXECUTION_ALLOWED=true`.
+Execution runs in Docker sandbox by default. Host execution is opt-in via `NEXUS_FF_HOST_EXECUTION_ALLOWED=true`
+and additionally requires explicit per-call approval (MCP elicitation, or a server-issued single-use approval token);
+an environment flag alone never enables host execution.
 
 ---
 

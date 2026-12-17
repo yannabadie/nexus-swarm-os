@@ -3,16 +3,19 @@ Git Handler - Execute git operations.
 
 NEXUS V9.6 Sprint 5.2b - Extracted from tool_manager.py
 
-Supports: status, diff, log, show, branch, pull (read-only operations)
-Blocked: push, commit, add, reset, checkout, merge, rebase (security)
+Supports read-only operations: status, diff, log, show
+Blocked: push, commit, add, reset, checkout, merge, rebase, pull, branch (security)
 """
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
+
+from core.security_pkg.security.execution_policy import validate_git_subcommand_args
 
 from .base import BaseHandler, ToolResult
 
@@ -25,10 +28,46 @@ class GitHandler(BaseHandler):
     """
 
     # Read-only operations (safe)
-    SAFE_OPS = {"status", "diff", "log", "show", "branch"}
+    SAFE_OPS = {"status", "diff", "log", "show"}
 
     # Write operations (blocked for security)
-    BLOCKED_OPS = {"push", "commit", "add", "reset", "checkout", "merge", "rebase"}
+    BLOCKED_OPS = {
+        "push",
+        "commit",
+        "add",
+        "reset",
+        "checkout",
+        "merge",
+        "rebase",
+        "pull",
+        "branch",
+        "fetch",
+        "clone",
+        "stash",
+        "tag",
+        "clean",
+        "mv",
+        "rm",
+        "revert",
+        "cherry-pick",
+        "gc",
+        "prune",
+        "update-ref",
+    }
+
+    # Defensive git configuration applied to every invocation so that a
+    # hostile repository cannot execute hooks, fsmonitor helpers, SSH
+    # commands or ext:: transports.
+    DEFENSIVE_GIT_ARGS = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ]
 
     @property
     def tool_name(self) -> str:
@@ -40,7 +79,7 @@ class GitHandler(BaseHandler):
 
         Args:
             args: {
-                "operation": "add|commit|status|diff|log|push|pull",
+                "operation": "status|diff|log|show",
                 "args": "additional arguments (optional)"
             }
 
@@ -65,15 +104,45 @@ class GitHandler(BaseHandler):
             )
 
         # Validate operation
-        allowed_ops = list(self.SAFE_OPS) + ["pull"]
-        if operation.lower() not in allowed_ops:
-            return self._error(f"Invalid git operation: {operation}. Allowed: {', '.join(allowed_ops)}")
+        operation = operation.lower()
+        if operation not in self.SAFE_OPS:
+            allowed_ops = ", ".join(sorted(self.SAFE_OPS))
+            return self._error(f"Invalid git operation: {operation}. Allowed: {allowed_ops}")
+
+        parsed_args: list[str] = []
+        if additional_args:
+            if not isinstance(additional_args, str):
+                return ToolResult(
+                    tool_name=self.tool_name,
+                    status="BLOCKED",
+                    output="",
+                    error="[SECURITY] Git arguments must be a string.",
+                )
+            try:
+                parsed_args = shlex.split(additional_args)
+            except ValueError:
+                return ToolResult(
+                    tool_name=self.tool_name,
+                    status="BLOCKED",
+                    output="",
+                    error="[SECURITY] Malformed git arguments.",
+                )
+
+        is_valid, error = validate_git_subcommand_args(operation, parsed_args)
+        if not is_valid:
+            return ToolResult(
+                tool_name=self.tool_name,
+                status="BLOCKED",
+                output="",
+                error=f"[SECURITY] {error}.",
+            )
 
         try:
             # Build git command
-            command = ["git", operation]
-            if additional_args:
-                command.extend(shlex.split(additional_args))
+            command = ["git", *self.DEFENSIVE_GIT_ARGS, operation, *parsed_args]
+            env = os.environ.copy()
+            env["GIT_OPTIONAL_LOCKS"] = "0"
+            env.setdefault("GIT_TERMINAL_PROMPT", "0")
 
             # Execute git command
             result = subprocess.run(
@@ -84,6 +153,7 @@ class GitHandler(BaseHandler):
                 timeout=60,
                 encoding="utf-8",
                 errors="replace",
+                env=env,
             )
 
             if result.returncode == 0:

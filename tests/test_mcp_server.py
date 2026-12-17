@@ -70,6 +70,22 @@ class MockOrchestrator:
         return {"state": "IDLE", "active_agent": "gemini", "iteration": 0, "memory_stats": {"total_messages": 0}}
 
 
+class ApprovedElicitResult:
+    """Mock accepted elicitation result for host execution approval."""
+
+    action = "accept"
+
+    def __init__(self, approve: bool = True):
+        self.data = {"approve": approve}
+
+
+class ApprovedContext:
+    """Mock MCP Context that approves host execution elicitation."""
+
+    async def elicit(self, message: str, schema):
+        return ApprovedElicitResult(approve=True)
+
+
 # =============================================================================
 # Test Server Module Loading
 # =============================================================================
@@ -206,7 +222,7 @@ class TestMCPTools:
         with patch("core.interface_pkg.mcp.server.execute_tool", mock_execute_tool):
             from core.interface_pkg.mcp.server import nexus_bash
 
-            result = await nexus_bash("echo hello", timeout=10)
+            result = await nexus_bash("echo hello", timeout=10, ctx=ApprovedContext())
 
             assert "successfully" in result
             assert len(mock_execute_tool.calls) == 1
@@ -218,7 +234,7 @@ class TestMCPTools:
         with patch("core.interface_pkg.mcp.server.execute_tool", mock_execute_tool):
             from core.interface_pkg.mcp.server import nexus_bash
 
-            await nexus_bash("echo hello", timeout=999)
+            await nexus_bash("echo hello", timeout=999, ctx=ApprovedContext())
 
             # Should have capped timeout to 120s (120000ms)
             _, params = mock_execute_tool.calls[0]

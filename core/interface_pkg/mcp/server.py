@@ -25,6 +25,7 @@ Reference: https://modelcontextprotocol.io/quickstart/server
 
 import json
 import logging
+import re
 import sys
 import threading
 import uuid
@@ -43,13 +44,18 @@ logger = logging.getLogger("nexus.mcp.server")
 # run(transport=...) that this module relies on, so accept either.
 try:
     try:
-        from mcp.server.fastmcp import FastMCP  # mcp 1.x
+        from mcp.server.fastmcp import Context, FastMCP  # mcp 1.x
     except ImportError:
-        from mcp.server.mcpserver import MCPServer as FastMCP  # mcp 2.x
+        from mcp.server.mcpserver import Context  # mcp 2.x
+        from mcp.server.mcpserver import MCPServer as FastMCP
+
+    from mcp.types import ToolAnnotations
 
     MCP_AVAILABLE = True
 except ImportError:
     MCP_AVAILABLE = False
+    Context = None
+    ToolAnnotations = None
     logger.warning("MCP SDK not installed. Install with: pip install mcp")
 
 
@@ -62,6 +68,78 @@ _ORCHESTRATOR = None
 _JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nexus-mcp-job")
 _JOB_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
+
+
+# =============================================================================
+# Untrusted content boundary (NEXUS-REV-04)
+# =============================================================================
+
+UNTRUSTED_CONTENT_OPEN = "<untrusted_content>"
+UNTRUSTED_CONTENT_CLOSE = "</untrusted_content>"
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_UNTRUSTED_TAG_RE = re.compile(r"(?i)<\s*(/?)\s*untrusted_content\s*>")
+
+
+def sanitize_untrusted_text(content: Any) -> str:
+    """Strip control characters and escape boundary tags in untrusted text."""
+    text = "" if content is None else str(content)
+    text = _CONTROL_CHARS_RE.sub("", text)
+    return _UNTRUSTED_TAG_RE.sub(lambda match: f"&lt;{match.group(1)}untrusted_content&gt;", text)
+
+
+def wrap_untrusted_content(content: Any) -> str:
+    """Wrap untrusted tool output in an escaped content boundary."""
+    cleaned = sanitize_untrusted_text(content)
+    return f"{UNTRUSTED_CONTENT_OPEN}\n{cleaned}\n{UNTRUSTED_CONTENT_CLOSE}"
+
+
+# =============================================================================
+# Host execution elicitation (NEXUS-REV-01)
+# =============================================================================
+
+try:
+    from pydantic import BaseModel, Field
+
+    class HostExecutionApprovalRequest(BaseModel):
+        """Explicit per-call confirmation payload for host shell execution."""
+
+        approve: bool = Field(description="Approve executing this exact shell command on the host (not in a sandbox)?")
+
+except ImportError:  # pragma: no cover - pydantic is a core dependency
+    HostExecutionApprovalRequest = None
+
+
+async def _request_host_execution_approval(ctx: Any | None, command: str) -> bool:
+    """
+    Ask the MCP client/user for explicit per-call confirmation.
+
+    Returns False whenever elicitation is unavailable, unsupported, declined,
+    cancelled or malformed: host execution is fail-closed.
+    """
+    if ctx is None or HostExecutionApprovalRequest is None:
+        return False
+    elicit = getattr(ctx, "elicit", None)
+    if not callable(elicit):
+        return False
+    message = f"NEXUS requests explicit approval for host shell execution.\nCommand: {command}"
+    try:
+        result = await elicit(message, HostExecutionApprovalRequest)
+    except Exception:
+        return False
+
+    action = getattr(result, "action", None)
+    action_value = getattr(action, "value", action)
+    if action_value is None:
+        action_value = getattr(result, "action_value", None)
+    if str(action_value).lower() != "accept":
+        return False
+
+    data = getattr(result, "data", None)
+    if data is None:
+        data = getattr(result, "content", None)
+    if isinstance(data, dict):
+        return data.get("approve") is True
+    return bool(getattr(data, "approve", False))
 
 
 def get_tool_manager():
@@ -610,7 +688,14 @@ if MCP_AVAILABLE:
     # File Operations
     # =========================================================================
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_read(file_path: str, offset: int = 0, limit: int = 500) -> str:
         """
         Read file contents from the NEXUS workspace.
@@ -635,12 +720,21 @@ if MCP_AVAILABLE:
                 },
             )
             logger.info("nexus_read done status=%s", result.status)
-            return result.output if result.status == "SUCCESS" else f"Error: {result.error}"
+            if result.status == "SUCCESS":
+                return wrap_untrusted_content(result.output)
+            return wrap_untrusted_content(f"Error: {result.error}")
         except Exception as e:
             logger.error(f"nexus_read error: {e}")
-            return f"Error reading file: {e}"
+            return wrap_untrusted_content(f"Error reading file: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_glob(pattern: str, path: str = ".") -> str:
         """
         Find files matching a glob pattern.
@@ -663,12 +757,21 @@ if MCP_AVAILABLE:
                 },
             )
             logger.info("nexus_glob done status=%s", result.status)
-            return result.output if result.status == "SUCCESS" else f"Error: {result.error}"
+            if result.status == "SUCCESS":
+                return wrap_untrusted_content(result.output)
+            return wrap_untrusted_content(f"Error: {result.error}")
         except Exception as e:
             logger.error(f"nexus_glob error: {e}")
-            return f"Error searching files: {e}"
+            return wrap_untrusted_content(f"Error searching files: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_grep(pattern: str, path: str = ".", file_type: str | None = None, context_lines: int = 0) -> str:
         """
         Search for patterns in files using ripgrep-style regex.
@@ -689,16 +792,25 @@ if MCP_AVAILABLE:
             if context_lines > 0:
                 params["-C"] = context_lines
             result = await _run_blocking(execute_tool, "grep", params)
-            return result.output if result.status == "SUCCESS" else f"Error: {result.error}"
+            if result.status == "SUCCESS":
+                return wrap_untrusted_content(result.output)
+            return wrap_untrusted_content(f"Error: {result.error}")
         except Exception as e:
             logger.error(f"nexus_grep error: {e}")
-            return f"Error searching: {e}"
+            return wrap_untrusted_content(f"Error searching: {e}")
 
     # =========================================================================
     # Code Analysis
     # =========================================================================
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        )
+    )
     async def nexus_analyze(task: str) -> str:
         """
         Analyze a coding task using NEXUS multi-agent collaboration.
@@ -715,12 +827,19 @@ if MCP_AVAILABLE:
         try:
             orch = get_orchestrator()
             result = await _run_blocking(orch.process_turn, task)
-            return result.get("response", "No response generated")
+            return wrap_untrusted_content(result.get("response", "No response generated"))
         except Exception as e:
             logger.error(f"nexus_analyze error: {e}")
-            return f"Error analyzing task: {e}"
+            return wrap_untrusted_content(f"Error analyzing task: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_status() -> str:
         """
         Get current NEXUS system status.
@@ -742,7 +861,14 @@ if MCP_AVAILABLE:
     # Research & Evidence Pack
     # =========================================================================
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_research(
         question: str,
         mode: str = "mock",
@@ -801,12 +927,19 @@ if MCP_AVAILABLE:
                     )
             else:
                 lines.append("- No sources matched the query at the current threshold.")
-            return "\n".join(lines) + "\n"
+            return wrap_untrusted_content("\n".join(lines) + "\n")
         except Exception as e:
             logger.error(f"nexus_research error: {e}")
-            return f"Error running research: {e}"
+            return wrap_untrusted_content(f"Error running research: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_memory_search(
         query: str,
         mode: str = "mock",
@@ -832,12 +965,19 @@ if MCP_AVAILABLE:
             import json
 
             logger.info("nexus_memory_search done sources=%s", len(payload.get("sources", [])))
-            return json.dumps(payload, indent=2, ensure_ascii=True)
+            return wrap_untrusted_content(json.dumps(payload, indent=2, ensure_ascii=True))
         except Exception as e:
             logger.error(f"nexus_memory_search error: {e}")
-            return f"Error searching memory: {e}"
+            return wrap_untrusted_content(f"Error searching memory: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=False,
+        )
+    )
     async def nexus_export_evidence_pack(
         question: str,
         mode: str = "mock",
@@ -865,12 +1005,19 @@ if MCP_AVAILABLE:
             import json
 
             logger.info("nexus_export_evidence_pack done output_dir=%s", outputs.get("output_dir"))
-            return json.dumps(outputs, indent=2, ensure_ascii=True)
+            return wrap_untrusted_content(json.dumps(outputs, indent=2, ensure_ascii=True))
         except Exception as e:
             logger.error(f"nexus_export_evidence_pack error: {e}")
-            return f"Error exporting evidence pack: {e}"
+            return wrap_untrusted_content(f"Error exporting evidence pack: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=False,
+        )
+    )
     async def nexus_start_evidence_job(
         question: str,
         mode: str = "mock",
@@ -891,35 +1038,56 @@ if MCP_AVAILABLE:
                 output_dir=output_dir,
                 paths=paths,
             )
-            return json.dumps(job, indent=2, ensure_ascii=True)
+            return wrap_untrusted_content(json.dumps(job, indent=2, ensure_ascii=True))
         except Exception as e:
             logger.error(f"nexus_start_evidence_job error: {e}")
-            return f"Error starting evidence job: {e}"
+            return wrap_untrusted_content(f"Error starting evidence job: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_job_status(job_id: str) -> str:
         """Fetch the latest state for a background job."""
         try:
-            return json.dumps(get_job_status(job_id), indent=2, ensure_ascii=True)
+            return wrap_untrusted_content(json.dumps(get_job_status(job_id), indent=2, ensure_ascii=True))
         except Exception as e:
             logger.error(f"nexus_job_status error: {e}")
-            return f"Error getting job status: {e}"
+            return wrap_untrusted_content(f"Error getting job status: {e}")
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     async def nexus_cancel_job(job_id: str) -> str:
         """Request cancellation for a background job."""
         try:
-            return json.dumps(cancel_job(job_id), indent=2, ensure_ascii=True)
+            return wrap_untrusted_content(json.dumps(cancel_job(job_id), indent=2, ensure_ascii=True))
         except Exception as e:
             logger.error(f"nexus_cancel_job error: {e}")
-            return f"Error cancelling job: {e}"
+            return wrap_untrusted_content(f"Error cancelling job: {e}")
 
     # =========================================================================
     # Shell Execution (sandboxed or validated host execution)
     # =========================================================================
 
-    @mcp.tool()
-    async def nexus_bash(command: str, timeout: int = 30) -> str:
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        )
+    )
+    async def nexus_bash(command: str, timeout: int = 30, ctx: Context | None = None) -> str:
         """
         Execute a shell command in the NEXUS workspace.
 
@@ -941,16 +1109,29 @@ if MCP_AVAILABLE:
             if bash_handler and hasattr(bash_handler, "effective_mode"):
                 effective_mode = bash_handler.effective_mode()
 
-            result = execute_tool(
-                "bash",
-                {
-                    "command": command,
-                    "timeout": min(timeout, 120) * 1000,  # Convert to ms, cap at 120s
-                },
-            )
+            params: dict[str, Any] = {
+                "command": command,
+                "timeout": min(timeout, 120) * 1000,  # Convert to ms, cap at 120s
+            }
+
+            requires_approval = True
+            if bash_handler is not None and hasattr(bash_handler, "requires_host_approval"):
+                requires_approval = bash_handler.requires_host_approval()
+
+            if requires_approval:
+                approved = await _request_host_execution_approval(ctx, command)
+                if not approved:
+                    return (
+                        f"[mode={effective_mode}] Error: Host execution requires explicit per-call "
+                        "approval; command refused."
+                    )
+                if bash_handler is not None and hasattr(bash_handler, "issue_host_approval"):
+                    params["approval_token"] = bash_handler.issue_host_approval(command)
+
+            result = execute_tool("bash", params)
             if result.status == "SUCCESS":
-                return f"[mode={effective_mode}]\n{result.output}"
-            return f"[mode={effective_mode}] Error: {result.error}"
+                return f"[mode={effective_mode}]\n{wrap_untrusted_content(result.output)}"
+            return f"[mode={effective_mode}] Error: {wrap_untrusted_content(result.error)}"
         except Exception as e:
             logger.error(f"nexus_bash error: {e}")
             return f"Error executing command: {e}"

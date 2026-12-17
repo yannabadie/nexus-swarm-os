@@ -169,29 +169,37 @@ class TestBashBlacklist:
         assert result.status == "BLOCKED"
         assert "redirect" in result.error.lower() or "parent" in result.error.lower()
 
-    def test_python_parent_file_not_blocked(self, tool_manager, mock_tool_request):
-        """Python execution of parent file is not inherently dangerous.
+    def test_python_script_blocked_by_allowlist(self, tool_manager, mock_tool_request):
+        """NEXUS-REV-01: python script execution is blocked by the explicit allowlist.
 
-        Note: This was previously blocked but is now allowed because:
-        1. python is not a blocked executable
-        2. Reading parent files is allowed (needed for evolution mode)
-        3. The script may not exist (FAILURE) but isn't BLOCKED
+        Only `python --version`/`-V` is allowlisted; arbitrary script execution
+        (including files in parent directories) is refused.
         """
         request = mock_tool_request("bash", {"command": "python ../test.py"})
         result = tool_manager.execute(request)
 
-        # Not BLOCKED - may FAIL because file doesn't exist, but that's OK
-        assert result.status != "BLOCKED"
+        assert result.status == "BLOCKED"
+        assert "not allowed" in result.error.lower() or "arguments" in result.error.lower()
 
     def test_safe_commands_allowed(self, tool_manager, mock_tool_request):
-        """Safe commands should be allowed."""
+        """Safe commands should be allowed with explicit per-call approval."""
+        bash_handler = tool_manager.tools["bash"]
+
         # List directory
-        request = mock_tool_request("bash", {"command": "ls -la"})
+        ls_command = "ls -la"
+        request = mock_tool_request(
+            "bash",
+            {"command": ls_command, "approval_token": bash_handler.issue_host_approval(ls_command)},
+        )
         result = tool_manager.execute(request)
         assert result.status != "BLOCKED"
 
         # Python version
-        request = mock_tool_request("bash", {"command": "python --version"})
+        version_command = "python --version"
+        request = mock_tool_request(
+            "bash",
+            {"command": version_command, "approval_token": bash_handler.issue_host_approval(version_command)},
+        )
         result = tool_manager.execute(request)
         assert result.status != "BLOCKED"
 

@@ -126,7 +126,7 @@ class ToolResult:
 - `BashHandler` - Execute shell commands with timeout and security validation
 
 **Version Control** (git_handler.py):
-- `GitHandler` - Git operations (status, diff, log, branch, pull)
+- `GitHandler` - Read-only Git operations (status, diff, log, show) with allowlisted arguments and defensive git config
 
 **Web** (web_handlers.py):
 - `WebSearchHandler` - Search the web (via Gemini CLI)
